@@ -1,0 +1,11 @@
+{
+  "defaults": {
+    "max_pages": 5,
+    "check_cwv": true,
+    "render_js": false,
+    "respect_robots": true,
+    "check_links": true
+  },
+  "history_limit": 100,
+  "targets": []
+}

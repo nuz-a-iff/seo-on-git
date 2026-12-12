@@ -1,0 +1,275 @@
+name: SEO Audit & Auto-Fix Agent
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: "Website URL to audit (leave empty to audit every target in seo-agent.config.json)"
+        required: false
+        type: string
+      crawl_depth:
+        description: "Max pages to crawl for target_url (1 = single URL)"
+        required: false
+        default: "5"
+        type: string
+      render_js:
+        description: "Render JavaScript SPAs with headless Chromium (Playwright)"
+        required: false
+        default: false
+        type: boolean
+      check_cwv:
+        description: "Fetch Core Web Vitals via PageSpeed Insights API (target_url only)"
+        required: false
+        default: true
+        type: boolean
+      fix_files_path:
+        description: "Directory or file path in repo to auto-fix SEO (e.g. uploads or public)"
+        required: false
+        default: "uploads"
+        type: string
+      base_url:
+        description: "Canonical base URL for fixed files (optional, defaults to target_url)"
+        required: false
+        type: string
+      use_ai_copy:
+        description: "Use GEMINI_API_KEY or OPENAI_API_KEY secret for AI-generated titles/descriptions"
+        required: false
+        default: false
+        type: boolean
+      create_issue:
+        description: "Create/update a GitHub tracking Issue per audited URL"
+        required: false
+        default: true
+        type: boolean
+      open_pr:
+        description: "Open a Pull Request with auto-fixed SEO files"
+        required: false
+        default: true
+        type: boolean
+      report_email:
+        description: "Email address to send the SEO report (requires SMTP secrets)"
+        required: false
+        type: string
+
+  schedule:
+    # Weekly, Monday 06:00 UTC — audits every target in seo-agent.config.json
+    - cron: "0 6 * * 1"
+
+  push:
+    paths:
+      - "uploads/**"
+      - "!uploads/.gitkeep"
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: seo-agent
+  cancel-in-progress: false
+
+env:
+  DATA_BRANCH: seo-data
+
+jobs:
+  audit:
+    name: Audit, report & build dashboard
+    if: ${{ github.event_name != 'push' }}
+    runs-on: ubuntu-latest
+    outputs:
+      site_ready: ${{ steps.site.outputs.ready }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Playwright Chromium (only if JS rendering is requested)
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          RENDER_JS: ${{ inputs.render_js }}
+        run: |
+          NEED=$(python -c "import json; c=json.load(open('seo-agent.config.json')); d=c.get('defaults', {}); print(any(str({**d, **t}.get('render_js')).lower() == 'true' for t in c.get('targets', [])))")
+          if [ "$RENDER_JS" = "true" ] || { [ -z "$TARGET_URL" ] && [ "$NEED" = "True" ]; }; then
+            pip install playwright
+            playwright install --with-deps chromium
+          else
+            echo "JS rendering not requested; skipping Playwright."
+          fi
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+        continue-on-error: true
+
+      - name: Check out history branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin "$DATA_BRANCH" >/dev/null; then
+            git fetch origin "$DATA_BRANCH"
+            git worktree add -B "$DATA_BRANCH" _data "origin/$DATA_BRANCH"
+          else
+            git worktree add --detach _data
+            git -C _data checkout --orphan "$DATA_BRANCH"
+            git -C _data rm -rfq --ignore-unmatch .
+            git -C _data clean -fdxq
+            echo "# SEO Agent audit history" > _data/README.md
+          fi
+          mkdir -p _data/history
+
+      - name: Run SEO audit
+        id: audit
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          CRAWL_DEPTH: ${{ inputs.crawl_depth || '5' }}
+          RENDER_JS: ${{ inputs.render_js }}
+          CHECK_CWV: ${{ inputs.check_cwv }}
+          PAGESPEED_API_KEY: ${{ secrets.PAGESPEED_API_KEY }}
+        run: |
+          if [ -n "$TARGET_URL" ]; then
+            FLAGS=""
+            [ "$RENDER_JS" = "true" ] && FLAGS="$FLAGS --render-js"
+            [ "$CHECK_CWV" = "true" ] && FLAGS="$FLAGS --cwv"
+            python seo_agent.py audit --url "$TARGET_URL" --max-pages "$CRAWL_DEPTH" $FLAGS --output-dir seo_reports
+          else
+            python seo_agent.py audit --config seo-agent.config.json --output-dir seo_reports
+          fi
+          if ls seo_reports/*/seo_report.json >/dev/null 2>&1; then
+            echo "has_report=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish audit to Job Summary
+        if: ${{ steps.audit.outputs.has_report == 'true' }}
+        run: |
+          for f in seo_reports/*/seo_report.md; do cat "$f" >> "$GITHUB_STEP_SUMMARY"; echo -e "\n---\n" >> "$GITHUB_STEP_SUMMARY"; done
+
+      - name: Send reports (tracking Issue / Email / Webhook)
+        if: ${{ steps.audit.outputs.has_report == 'true' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CREATE_ISSUE: ${{ (github.event_name == 'workflow_dispatch' && !inputs.create_issue) && 'false' || 'true' }}
+          REPORT_EMAIL: ${{ inputs.report_email || secrets.SEO_REPORT_EMAIL }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          WEBHOOK_URL: ${{ secrets.SEO_WEBHOOK_URL }}
+          DASHBOARD_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          python seo_agent.py send-report --reports-dir seo_reports --history-dir _data/history --dashboard-url "$DASHBOARD_URL"
+
+      - name: Save audit history
+        if: ${{ steps.audit.outputs.has_report == 'true' }}
+        run: |
+          python seo_agent.py save-history --reports-dir seo_reports --history-dir _data/history
+          cd _data
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -qm "chore(seo): audit history $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push origin "HEAD:$DATA_BRANCH"
+          fi
+
+      - name: Build dashboard
+        id: site
+        if: ${{ steps.pages.outcome == 'success' }}
+        run: |
+          python seo_agent.py build-site --history-dir _data/history --out site --repo "${{ github.repository }}"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Pages artifact
+        if: ${{ steps.site.outputs.ready == 'true' }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Upload reports as workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: seo-agent-reports
+          path: seo_reports/
+          if-no-files-found: ignore
+
+      - name: Pages not enabled notice
+        if: ${{ steps.pages.outcome != 'success' }}
+        run: echo "::notice::GitHub Pages is not enabled. Settings → Pages → Source → GitHub Actions to publish the dashboard."
+
+  deploy-pages:
+    name: Deploy dashboard to GitHub Pages
+    needs: audit
+    if: ${{ needs.audit.outputs.site_ready == 'true' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  fix:
+    name: Auto-fix files & open PR
+    if: ${{ github.event_name != 'schedule' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Auto-fix uploaded / target files
+        id: fix
+        env:
+          FIX_PATH: ${{ inputs.fix_files_path || 'uploads' }}
+          BASE_URL: ${{ inputs.base_url || inputs.target_url }}
+          USE_AI: ${{ inputs.use_ai_copy }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ -d "$FIX_PATH" ] || [ -f "$FIX_PATH" ]; then
+            AI_FLAG=""
+            [ "$USE_AI" = "true" ] && AI_FLAG="--use-ai"
+            python seo_agent.py fix --path "$FIX_PATH" --base-url "$BASE_URL" --generate-robots-sitemap $AI_FLAG \
+              --report-out seo_reports/fix_summary.md
+            cat seo_reports/fix_summary.md >> "$GITHUB_STEP_SUMMARY"
+            if [ -n "$(git status --porcelain -- "$FIX_PATH")" ]; then
+              echo "changes_made=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Path $FIX_PATH not found, skipping auto-fix."
+          fi
+
+      - name: Open Pull Request with SEO fixes
+        if: ${{ steps.fix.outputs.changes_made == 'true' && (github.event_name == 'push' || inputs.open_pr == true) }}
+        uses: peter-evans/create-pull-request@v6
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          add-paths: ${{ inputs.fix_files_path || 'uploads' }}
+          commit-message: "chore(seo): auto-fix missing SEO features"
+          title: "SEO Agent: Auto-fixed missing SEO features"
+          body-path: seo_reports/fix_summary.md
+          branch: seo-agent/auto-fixes
+          delete-branch: true
